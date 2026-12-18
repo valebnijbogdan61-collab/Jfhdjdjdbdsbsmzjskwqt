@@ -11,6 +11,7 @@ permissions:
 env:
   ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
   SDL2_VERSION: 2.30.9
+  GRADLE_VERSION: 8.5
   APP_ID: com.blackwater.game
   APP_NAME: Black Water
 
@@ -28,14 +29,9 @@ jobs:
 
           ZIP_FILE=$(find . -maxdepth 3 -iname "*black*water*.zip" -o -iname "*.zip" | head -n 1 || true)
           if [ -z "$ZIP_FILE" ]; then
-            echo "ZIP archive not found, using repository root"
-            cp -a . _unpack/repo || true
             PROJ="$GITHUB_WORKSPACE"
           else
-            echo "Unpacking archive: $ZIP_FILE"
             unzip -q -o "$ZIP_FILE" -d proj
-
-            # Якщо всередині є єдина вкладена папка з CMakeLists.txt — підіймаємо її
             NESTED_CMAKE=$(find proj -mindepth 2 -maxdepth 4 -name CMakeLists.txt | head -n 1 || true)
             if [ -n "$NESTED_CMAKE" ] && [ ! -f "proj/CMakeLists.txt" ]; then
               SRC_DIR=$(dirname "$NESTED_CMAKE")
@@ -48,7 +44,6 @@ jobs:
 
           echo "PROJ=$PROJ" >> "$GITHUB_ENV"
           ls -la "$PROJ"
-          ls -la "$PROJ/src" "$PROJ/assets" "$PROJ/android" 2>/dev/null || true
 
       - uses: actions/setup-java@v4
         with:
@@ -78,7 +73,8 @@ jobs:
           mkdir -p "$APP_DIR/app/src/main/java/org/libsdl/app" \
                    "$APP_DIR/app/src/main/cpp" \
                    "$APP_DIR/app/src/main/assets" \
-                   "$APP_DIR/app/src/main/res"
+                   "$APP_DIR/app/src/main/res" \
+                   "$APP_DIR/gradle/wrapper"
 
           cp "$APP_DIR/app/jni/SDL2/android-project/app/src/main/java/org/libsdl/app/"*.java \
              "$APP_DIR/app/src/main/java/org/libsdl/app/"
@@ -108,6 +104,14 @@ jobs:
           cat > "$APP_DIR/gradle.properties" << 'EOF'
           org.gradle.jvmargs=-Xmx3g
           android.useAndroidX=true
+          EOF
+
+          cat > "$APP_DIR/gradle/wrapper/gradle-wrapper.properties" << EOF
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
           EOF
 
           cat > "$APP_DIR/app/build.gradle" << EOF
@@ -171,14 +175,13 @@ jobs:
           target_link_libraries(main PRIVATE SDL2::SDL2 GLESv1_CM log android)
           EOF
 
-      - name: Build APK with Gradle
+      - name: Build APK with Gradle 8.5
         run: |
           set -e
           cd "$PROJ/android"
-          if [ ! -f "./gradlew" ]; then
-            sudo apt-get update -qq && sudo apt-get install -y -qq gradle
-            gradle wrapper --gradle-version 8.5
-          fi
+          curl -fsSL "https://services.gradle.org/distributions/gradle-${GRADLE_VERSION}-bin.zip" -o /tmp/gradle.zip
+          unzip -q -o /tmp/gradle.zip -d /tmp/gradle-dist
+          "/tmp/gradle-dist/gradle-${GRADLE_VERSION}/bin/gradle" wrapper --gradle-version "${GRADLE_VERSION}" --no-daemon
           chmod +x ./gradlew
           ./gradlew assembleDebug --no-daemon
           APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
