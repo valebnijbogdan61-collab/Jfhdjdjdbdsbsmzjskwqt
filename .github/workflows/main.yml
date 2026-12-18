@@ -1,0 +1,199 @@
+name: Build Black Water APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+  SDL2_VERSION: 2.30.9
+  APP_ID: com.blackwater.game
+  APP_NAME: Black Water
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Auto-unpack Black Water archive
+        run: |
+          set -e
+          rm -rf proj _unpack
+          mkdir -p proj _unpack
+
+          ZIP_FILE=$(find . -maxdepth 3 -iname "*black*water*.zip" -o -iname "*.zip" | head -n 1 || true)
+          if [ -z "$ZIP_FILE" ]; then
+            echo "ZIP archive not found, using repository root"
+            cp -a . _unpack/repo || true
+            PROJ="$GITHUB_WORKSPACE"
+          else
+            echo "Unpacking archive: $ZIP_FILE"
+            unzip -q -o "$ZIP_FILE" -d proj
+
+            # Якщо всередині є єдина вкладена папка з CMakeLists.txt — підіймаємо її
+            NESTED_CMAKE=$(find proj -mindepth 2 -maxdepth 4 -name CMakeLists.txt | head -n 1 || true)
+            if [ -n "$NESTED_CMAKE" ] && [ ! -f "proj/CMakeLists.txt" ]; then
+              SRC_DIR=$(dirname "$NESTED_CMAKE")
+              cp -a "$SRC_DIR/." _unpack/merged/
+              rm -rf proj
+              mv _unpack/merged proj
+            fi
+            PROJ="$GITHUB_WORKSPACE/proj"
+          fi
+
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          ls -la "$PROJ"
+          ls -la "$PROJ/src" "$PROJ/assets" "$PROJ/android" 2>/dev/null || true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK, NDK and CMake
+        run: |
+          set -e
+          SDKM="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platform-tools" "platforms;android-33" "build-tools;33.0.2" "ndk;26.1.10909125" "cmake;3.22.1"
+
+      - name: Fetch SDL2 source
+        run: |
+          set -e
+          curl -fsSL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-${SDL2_VERSION}.tar.gz" -o sdl2.tar.gz
+          tar -xzf sdl2.tar.gz
+          rm -rf "$PROJ/android/app/jni/SDL2"
+          mkdir -p "$PROJ/android/app/jni"
+          mv "SDL2-${SDL2_VERSION}" "$PROJ/android/app/jni/SDL2"
+
+      - name: Prepare Android Gradle project for Black Water
+        run: |
+          set -e
+          APP_DIR="$PROJ/android"
+          mkdir -p "$APP_DIR/app/src/main/java/org/libsdl/app" \
+                   "$APP_DIR/app/src/main/cpp" \
+                   "$APP_DIR/app/src/main/assets" \
+                   "$APP_DIR/app/src/main/res"
+
+          cp "$APP_DIR/app/jni/SDL2/android-project/app/src/main/java/org/libsdl/app/"*.java \
+             "$APP_DIR/app/src/main/java/org/libsdl/app/"
+
+          if [ -d "$PROJ/assets" ]; then
+            cp -r "$PROJ/assets/." "$APP_DIR/app/src/main/assets/"
+          fi
+          if [ -d "$PROJ/android/res" ]; then
+            cp -r "$PROJ/android/res/." "$APP_DIR/app/src/main/res/"
+          fi
+
+          cat > "$APP_DIR/settings.gradle" << 'EOF'
+          rootProject.name = "BlackWater"
+          include ':app'
+          EOF
+
+          cat > "$APP_DIR/build.gradle" << 'EOF'
+          buildscript {
+            repositories { google(); mavenCentral() }
+            dependencies { classpath 'com.android.tools.build:gradle:8.2.2' }
+          }
+          allprojects {
+            repositories { google(); mavenCentral() }
+          }
+          EOF
+
+          cat > "$APP_DIR/gradle.properties" << 'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          EOF
+
+          cat > "$APP_DIR/app/build.gradle" << EOF
+          plugins { id 'com.android.application' }
+          android {
+            namespace "${APP_ID}"
+            compileSdk 33
+            defaultConfig {
+              applicationId "${APP_ID}"
+              minSdk 24
+              targetSdk 33
+              versionCode 1
+              versionName "0.1-days1-5"
+              externalNativeBuild {
+                cmake {
+                  cppFlags "-std=c++17"
+                  arguments "-DANDROID_STL=c++_shared"
+                }
+              }
+              ndk { abiFilters 'arm64-v8a' }
+            }
+            buildTypes {
+              debug { signingConfig signingConfigs.debug }
+              release { signingConfig signingConfigs.debug }
+            }
+            externalNativeBuild {
+              cmake { path "src/main/cpp/CMakeLists.txt" }
+            }
+          }
+          EOF
+
+          cat > "$APP_DIR/app/src/main/AndroidManifest.xml" << EOF
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+            <application android:label="${APP_NAME}" android:icon="@mipmap/ic_launcher" android:hasCode="true">
+              <activity android:name="org.libsdl.app.SDLActivity"
+                        android:exported="true"
+                        android:screenOrientation="landscape"
+                        android:configChanges="orientation|keyboardHidden|screenSize">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN" />
+                  <category android:name="android.intent.category.LAUNCHER" />
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          EOF
+
+          cat > "$APP_DIR/app/src/main/cpp/CMakeLists.txt" << 'EOF'
+          cmake_minimum_required(VERSION 3.22.1)
+          project(black_water_android)
+          set(CMAKE_CXX_STANDARD 17)
+          add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../../jni/SDL2 sdl2_build)
+          add_library(main SHARED
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../../src/main.cpp
+          )
+          target_include_directories(main PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../../src
+            ${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party
+          )
+          target_link_libraries(main PRIVATE SDL2::SDL2 GLESv1_CM log android)
+          EOF
+
+      - name: Build APK with Gradle
+        run: |
+          set -e
+          cd "$PROJ/android"
+          if [ ! -f "./gradlew" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq gradle
+            gradle wrapper --gradle-version 8.5
+          fi
+          chmod +x ./gradlew
+          ./gradlew assembleDebug --no-daemon
+          APK_PATH=$(find app/build/outputs/apk -name "*.apk" | head -n 1)
+          test -n "$APK_PATH"
+          cp "$APK_PATH" "$GITHUB_WORKSPACE/BlackWater.apk"
+          echo "APK_PATH=$GITHUB_WORKSPACE/BlackWater.apk" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BlackWater-apk
+          path: BlackWater.apk
+
+      - name: Publish GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1-${{ github.run_number }}"
+          gh release create "$TAG" "$APK_PATH" --title "Black Water APK ($TAG)" --notes "Android APK build" || true
